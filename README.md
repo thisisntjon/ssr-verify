@@ -9,6 +9,7 @@ Zero-dependency, MIT-licensed deterministic verifier, OOXML spreadsheet scanner,
 3. **`ssr-verify check-s3 <s3_key> [--md5 <hex>]`** (`<1s` live): Streams any `CC BY` / `CC0` PMC Open Access workbook directly from AWS S3, verifies NLM MD5 integrity, and reports cell-level Tier-1 errata.
 4. **`ssr-verify apply-overlay`**: Deterministically applies `exclude` and `rekey` benchmark overlays to local JSONL/JSON datasets.
 5. **`ssr-verify make-datapackage`**: Emits Frictionless Data Package v2 `datapackage.json` and `SHA256SUMS.txt`.
+6. **`ssr-audit-pack` (optional `.[pack]` extra)**: Vendored MIT Apache Parquet, MLCommons Croissant 1.1, and byte-verified `SHA256SUMS.txt` packager (`pip install -e ".[pack]"`).
 
 ## Quickstart (Python 3.11+, Zero External Dependencies)
 
@@ -22,6 +23,13 @@ ssr-verify --pretty check path/to/release_bundle
 ssr-verify --pretty check-s3 PMC13201132.1/Table_2.XLSX --md5 bdc615728f21c86005b3eba7090d27a1
 ```
 
+Optional Parquet + Croissant 1.1 packager:
+
+```bash
+pip install -e ".[pack]"
+ssr-audit-pack --help
+```
+
 ## License
 
-MIT (`dependencies = []`, zero GPL or PolyForm dependencies).
+MIT (core `ssr-verify` keeps `dependencies = []`, zero GPL or PolyForm dependencies).
