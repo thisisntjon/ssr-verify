@@ -8,6 +8,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from ssr_verify import __version__
 from ssr_verify.schema import (
     contains_forbidden_canary,
     find_clock_violations,
@@ -19,7 +20,11 @@ from ssr_verify.xlsx_scanner import scan_xlsx_bytes
 S3_BASE = "https://pmc-oa-opendata.s3.amazonaws.com"
 
 
-def check_bundle(bundle_path: Path, enforce_clock_policy: bool = True) -> dict[str, Any]:
+def check_bundle(
+    bundle_path: Path,
+    enforce_clock_policy: bool = True,
+    strict_canary: bool = False,
+) -> dict[str, Any]:
     """Verify an errata bundle directory (or single JSON/JSONL file) offline in <1s.
 
     Checks:
@@ -33,7 +38,11 @@ def check_bundle(bundle_path: Path, enforce_clock_policy: bool = True) -> dict[s
     rows_checked = 0
 
     if bundle_path.is_file():
-        return _check_single_file(bundle_path, enforce_clock_policy=enforce_clock_policy)
+        return _check_single_file(
+            bundle_path,
+            enforce_clock_policy=enforce_clock_policy,
+            strict_canary=strict_canary,
+        )
 
     if not bundle_path.is_dir():
         return {"ok": False, "issues": [f"Bundle path does not exist: {bundle_path}"]}
@@ -88,9 +97,13 @@ def check_bundle(bundle_path: Path, enforce_clock_policy: bool = True) -> dict[s
 
     # 3. Validate all errata_rows*.jsonl files
     for jf in sorted(bundle_path.glob("errata_rows*.jsonl")):
-        sub = _check_single_file(jf, enforce_clock_policy=enforce_clock_policy)
-        rows_checked += sub["rows_checked"]
-        issues.extend(sub["issues"])
+        sub_issues, sub_rows = _collect_file_issues(
+            jf,
+            enforce_clock_policy=enforce_clock_policy,
+            strict_canary=strict_canary,
+        )
+        rows_checked += sub_rows
+        issues.extend(sub_issues)
 
     # 4. Global canary sweep across ALL text/json files in bundle
     for fpath in sorted(bundle_path.rglob("*")):
@@ -114,7 +127,11 @@ def check_bundle(bundle_path: Path, enforce_clock_policy: bool = True) -> dict[s
     }
 
 
-def _check_single_file(path: Path, enforce_clock_policy: bool = True) -> dict[str, Any]:
+def _collect_file_issues(
+    path: Path,
+    enforce_clock_policy: bool = True,
+    strict_canary: bool = False,
+) -> tuple[list[str], int]:
     issues: list[str] = []
     rows_checked = 0
     if path.suffix.lower() == ".jsonl":
@@ -128,17 +145,38 @@ def _check_single_file(path: Path, enforce_clock_policy: bool = True) -> dict[st
                 issues.append(f"{path.name}:{lineno} malformed JSON: {exc}")
                 continue
             rows_checked += 1
-            for err in validate_errata_row(row, enforce_clock_policy=enforce_clock_policy):
+            for err in validate_errata_row(
+                row,
+                enforce_clock_policy=enforce_clock_policy,
+                strict_canary=strict_canary,
+            ):
                 issues.append(f"{path.name}:{lineno} ({row.get('erratum_id', '?')}): {err}")
     elif path.suffix.lower() == ".json":
         obj = json.loads(path.read_text(encoding="utf-8"))
         rows = obj if isinstance(obj, list) else obj.get("rows", [obj])
         for idx, row in enumerate(rows):
             rows_checked += 1
-            for err in validate_errata_row(row, enforce_clock_policy=enforce_clock_policy):
+            for err in validate_errata_row(
+                row,
+                enforce_clock_policy=enforce_clock_policy,
+                strict_canary=strict_canary,
+            ):
                 issues.append(f"{path.name}[{idx}]: {err}")
     else:
         issues.append(f"Unsupported single-file format: {path.suffix}")
+    return issues, rows_checked
+
+
+def _check_single_file(
+    path: Path,
+    enforce_clock_policy: bool = True,
+    strict_canary: bool = False,
+) -> dict[str, Any]:
+    issues, rows_checked = _collect_file_issues(
+        path,
+        enforce_clock_policy=enforce_clock_policy,
+        strict_canary=strict_canary,
+    )
     return {
         "ok": len(issues) == 0,
         "bundle": str(path),
@@ -154,7 +192,7 @@ def verify_live_pmc_s3(s3_key: str, expected_md5: str | None = None, timeout_s: 
     """Stream one PMC CC-BY/CC0 workbook live from AWS S3 via stdlib urllib and verify MD5 + OOXML."""
     encoded = urllib.parse.quote(s3_key, safe="/")
     url = f"{S3_BASE}/{encoded}"
-    req = urllib.request.Request(url, headers={"User-Agent": "ssr-verify/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": f"ssr-verify/{__version__}"})
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         raw = resp.read()
     scan = scan_xlsx_bytes(raw, source_name=s3_key)

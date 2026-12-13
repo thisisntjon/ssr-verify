@@ -31,8 +31,8 @@ def item(verdict="CONTRADICTORY_FALSE_CONSTRAINT"):
 
 class ReleaseBoundary(unittest.TestCase):
     def test_package_versions_match(self):
-        self.assertEqual(__version__, "1.1.1")
         self.assertEqual(tomllib.loads((ROOT/"pyproject.toml").read_text())["project"]["version"], __version__)
+        self.assertRegex(__version__, r"^\d+\.\d+\.\d+$")
 
     def test_eight_forbidden_keys_case_insensitive_nested(self):
         self.assertEqual(FORBIDDEN_HASH_KEYED_KEYS, KEYS)

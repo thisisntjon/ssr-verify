@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ssr-verify"
-version = "1.1.1"
+version = "1.2.0"
 description = "Zero-dependency deterministic verifier, OOXML spreadsheet scanner, and benchmark overlay CLI for Simone Systems Research empirical errata, with optional Croissant 1.1 / Parquet packaging."
 readme = "README.md"
 license = {text = "MIT"}

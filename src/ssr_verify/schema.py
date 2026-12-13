@@ -61,6 +61,53 @@ FORBIDDEN_HASH_KEYED_KEYS = {
     "plaintext_answer",
 }
 
+BROWSECOMP_CATEGORY_WORDS = {
+    "contradictory_false_constraint": "the gold answer contradicts one of the prompt constraints",
+    "brittle_exact_match_grader": "the exact-match grader rejects valid surface forms of the answer",
+    "non_unique_multiple_valid": "more than one answer satisfies every constraint",
+    "unverifiable_dead_source": "a required source can no longer be checked",
+    "temporal_drift": "the answer has changed since the prompt was written",
+}
+
+BROWSECOMP_METADATA_ONLY_SUMMARIES = {
+    "contradictory_false_constraint": "A constraint was classified as contradictory or false.",
+    "brittle_exact_match_grader": "The answer-matching rule was classified as brittle.",
+    "unverifiable_dead_source": "The supporting source could not be verified.",
+    "non_unique_multiple_valid": "The constraints were classified as admitting multiple valid answers.",
+    "temporal_drift": "The answer was classified as dependent on a changing fact.",
+}
+
+BROWSECOMP_WITHHELD_NOTICE = (
+    "Benchmark wording, paraphrases, answers, entities and source clues are withheld. "
+    "This record carries classification metadata and hashes only."
+)
+
+STRICT_CANARY_TEXT_RE = re.compile(r"canary-safe\s+paraphrase:|<HASHED_GOLD>|HASHED_GOLD", re.I)
+STRICT_CANARY_CLUE_RE = re.compile(r"\b(?:constraint\s+C\d|fails\s+C\d|C\d-C\d)\b", re.I)
+CONFIDENCE_RE = re.compile(r"confidence=([A-Z]+)")
+
+
+def format_hash_keyed_public_summary(
+    row_index: int | None,
+    topic: str | None,
+    category: str | None,
+    severity: str | None,
+    confidence: str | None = None,
+) -> str:
+    """Emit the fixed, entity-free public summary template for BrowseComp hash-keyed errata."""
+    what = BROWSECOMP_CATEGORY_WORDS.get(
+        str(category or ""),
+        str(category or "defect").replace("_", " "),
+    )
+    where = f"Row {row_index}" if isinstance(row_index, int) and not isinstance(row_index, bool) else "This row"
+    topic_text = f" ({topic})" if topic else ""
+    conf = f", {str(confidence).lower()} confidence" if confidence else ""
+    return (
+        f"{where}{topic_text}: {what} ({severity}{conf}). "
+        "Prompt wording, entity names and evidence notes are withheld here; "
+        "they are in the canary-encrypted evidence file."
+    )
+
 FORBIDDEN_URL_TOKENS = (
     "vertexaisearch.cloud.google.com",
     "grounding-api-redirect",
@@ -166,7 +213,11 @@ def _iter_keys(obj: Any, path: str = "") -> list[tuple[str, str]]:
     return out
 
 
-def validate_errata_row(row: dict[str, Any], enforce_clock_policy: bool = True) -> list[str]:
+def validate_errata_row(
+    row: dict[str, Any],
+    enforce_clock_policy: bool = True,
+    strict_canary: bool = False,
+) -> list[str]:
     """Validate one errata-row.v1 dict against structure and all 5 safety firewalls.
 
     Returns a list of error strings (empty list == passed).
@@ -214,16 +265,50 @@ def validate_errata_row(row: dict[str, Any], enforce_clock_policy: bool = True) 
             if not HEX64_RE.match(ss) or len(set(ss)) == 1:
                 errors.append(f"Invalid or dummy source_sha256: {sha!r}")
 
-    # Firewall 1: BrowseComp Canary Gate
-    if row.get("canary_policy") == "hash_keyed_no_verbatim":
+    # Firewall 1: BrowseComp / Hash-Keyed Canary Gate
+    is_hash_keyed = row.get("canary_policy") == "hash_keyed_no_verbatim"
+    if is_hash_keyed:
         for kpath, kname in _iter_keys(row):
             if kname.lower() in FORBIDDEN_HASH_KEYED_KEYS:
                 errors.append(f"Canary firewall blocked forbidden key {kpath!r} under hash_keyed_no_verbatim")
+        if strict_canary:
+            exp_val = str(ev.get("expected_or_rule") or "").strip() if isinstance(ev, dict) else ""
+            if exp_val and exp_val != BROWSECOMP_WITHHELD_NOTICE:
+                errors.append(
+                    "Strict canary firewall rejected non-standard evidence.expected_or_rule under hash_keyed_no_verbatim"
+                )
+            summary_str = str(row.get("summary") or "")
+            if STRICT_CANARY_CLUE_RE.search(summary_str):
+                errors.append(
+                    "Strict canary firewall rejected atomic constraint/clue prose in summary under hash_keyed_no_verbatim"
+                )
+            if row.get("audit_id") == "browsecomp-audit-2026":
+                meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+                obs_str = str(ev.get("observed") or "") if isinstance(ev, dict) else ""
+                conf_m = CONFIDENCE_RE.search(obs_str)
+                cat_key = str(row.get("category") or "").lower()
+                allowed_summaries = {
+                    format_hash_keyed_public_summary(
+                        row_index=meta.get("row_index"),
+                        topic=meta.get("topic"),
+                        category=cat_key,
+                        severity=row.get("severity"),
+                        confidence=conf_m.group(1) if conf_m else None,
+                    )
+                }
+                if cat_key in BROWSECOMP_METADATA_ONLY_SUMMARIES:
+                    allowed_summaries.add(BROWSECOMP_METADATA_ONLY_SUMMARIES[cat_key])
+                if summary_str not in allowed_summaries:
+                    errors.append(
+                        "Strict canary firewall requires fixed entity-free summary template for browsecomp-audit-2026"
+                    )
 
     for spath, sval in _iter_strings(row):
         low = sval.lower()
         if contains_forbidden_canary(sval):
             errors.append(f"Canary firewall detected forbidden canary token in {spath}")
+        if strict_canary and is_hash_keyed and STRICT_CANARY_TEXT_RE.search(sval):
+            errors.append(f"Strict canary firewall rejected paraphrase/HASHED_GOLD marker in {spath}")
         for bad_u in FORBIDDEN_URL_TOKENS:
             if bad_u in low:
                 errors.append(f"URL firewall blocked grounding redirect in {spath}")

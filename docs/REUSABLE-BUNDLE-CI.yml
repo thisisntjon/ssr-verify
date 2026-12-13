@@ -1,0 +1,42 @@
+# Copy into .github/workflows/verify-bundle.yml in any SSR Pillar 1 errata repository.
+# Verifies SHA256SUMS.txt, Frictionless datapackage.json, errata-row.v1 schema, and
+# all 5 safety firewalls including --strict-canary on every pull request and release tag.
+name: Verify Errata Bundle
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout errata bundle
+        uses: actions/checkout@v4
+        with:
+          path: bundle
+
+      - name: Checkout pinned ssr-verify
+        uses: actions/checkout@v4
+        with:
+          repository: thisisntjon/ssr-verify
+          ref: v1.2.0
+          path: ssr-verify
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify SHA256SUMS.txt byte parity
+        working-directory: bundle
+        run: sha256sum -c SHA256SUMS.txt
+
+      - name: Verify schema and strict canary firewall via ssr-verify
+        env:
+          PYTHONPATH: ssr-verify/src
+        run: python -m ssr_verify --pretty check --strict-canary bundle

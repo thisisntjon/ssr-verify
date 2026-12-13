@@ -10,19 +10,27 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import re
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
 
+from ssr_verify import __version__
 from ssr_verify.checker import check_bundle
 from ssr_verify.overlays import apply_overlay_file
+from ssr_verify.receipts import build_receipts_index
 from ssr_verify.schema import (
+    BROWSECOMP_METADATA_ONLY_SUMMARIES,
+    BROWSECOMP_WITHHELD_NOTICE,
+    FORBIDDEN_HASH_KEYED_KEYS,
     build_frictionless_datapackage,
+    format_hash_keyed_public_summary,
     scrub_clock_tokens,
     validate_errata_row,
     write_sha256sums,
 )
+from ssr_verify.spot_audit import score_spot_audit_packet, write_spot_audit_receipt
 from ssr_verify.xlsx_scanner import scan_path, scan_xlsx_bytes, to_sarif
 
 
@@ -254,6 +262,191 @@ class TestSsrVerifyMod1(unittest.TestCase):
             code = py.read_text(encoding="utf-8")
             for forbidden in ("import statcheck", "from statcheck", "forensic_metascience_ai_toolkit"):
                 self.assertNotIn(forbidden, code)
+
+    def test_07_version_parity_and_all_eight_forbidden_keys(self) -> None:
+        pyproject = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+        m = re.search(r'^version\s*=\s*"([^"]+)"', pyproject, re.M)
+        self.assertIsNotNone(m)
+        self.assertEqual(__version__, m.group(1))
+
+        expected_keys = {
+            "prompt",
+            "problem",
+            "question_text",
+            "question_prompt",
+            "gold_answer",
+            "answer_text",
+            "verbatim_prompt",
+            "plaintext_answer",
+        }
+        self.assertEqual(FORBIDDEN_HASH_KEYED_KEYS, expected_keys)
+        for key in sorted(expected_keys):
+            bad = _valid_row(
+                audit_id="gaia-audit-2026",
+                canary_policy="hash_keyed_no_verbatim",
+                metadata={key: "secret"},
+            )
+            errs = validate_errata_row(bad)
+            self.assertTrue(any("Canary firewall blocked forbidden key" in e for e in errs), msg=f"missed {key}")
+
+    def test_08_strict_canary_firewall_blocks_paraphrases_and_accepts_template(self) -> None:
+        leaking_bc = _valid_row(
+            erratum_id="SSR-2026-BC-0023",
+            audit_id="browsecomp-audit-2026",
+            domain="ai_benchmark",
+            target_id="BC-0023",
+            locator="row:23 (TV shows & movies)",
+            severity="T1_CRITICAL",
+            category="contradictory_false_constraint",
+            action="exclude",
+            summary="Gold answer <HASHED_GOLD> fails C4 on an actor clue.",
+            evidence={
+                "observed": "verdict=CONTRADICTORY_FALSE_CONSTRAINT | confidence=HIGH",
+                "expected_or_rule": "canary-safe paraphrase: Identify the series...",
+                "source_sha256": "a" * 63 + "b",
+            },
+            canary_policy="hash_keyed_no_verbatim",
+            metadata={"row_index": 23, "topic": "TV shows & movies"},
+        )
+        # Non-strict mode passes structural schema; strict_canary MUST catch all leaks
+        self.assertEqual(validate_errata_row(leaking_bc, strict_canary=False), [])
+        strict_errs = validate_errata_row(leaking_bc, strict_canary=True)
+        self.assertTrue(any("expected_or_rule" in e for e in strict_errs), msg=str(strict_errs))
+        self.assertTrue(any("paraphrase/HASHED_GOLD" in e for e in strict_errs), msg=str(strict_errs))
+        self.assertTrue(any("fixed entity-free summary template" in e for e in strict_errs), msg=str(strict_errs))
+
+        clean_bc = dict(leaking_bc)
+        clean_bc["summary"] = format_hash_keyed_public_summary(
+            row_index=23,
+            topic="TV shows & movies",
+            category="contradictory_false_constraint",
+            severity="T1_CRITICAL",
+            confidence="HIGH",
+        )
+        clean_bc["evidence"] = {
+            "observed": "verdict=CONTRADICTORY_FALSE_CONSTRAINT | confidence=HIGH",
+            "source_sha256": "a" * 63 + "b",
+        }
+        self.assertEqual(validate_errata_row(clean_bc, strict_canary=True), [])
+
+        # Live browsecomp v1.0.1 metadata-only format + withholding notice also passes strict_canary
+        meta_only_bc = dict(leaking_bc)
+        meta_only_bc["locator"] = "row:23"
+        meta_only_bc["summary"] = BROWSECOMP_METADATA_ONLY_SUMMARIES["contradictory_false_constraint"]
+        meta_only_bc["evidence"] = {
+            "observed": "Audit classification: CONTRADICTORY_FALSE_CONSTRAINT; substantive_defect=true.",
+            "expected_or_rule": BROWSECOMP_WITHHELD_NOTICE,
+            "source_sha256": "a" * 63 + "b",
+        }
+        meta_only_bc["metadata"] = {"row_index": 23, "stratum": "B_targeted"}
+        self.assertEqual(validate_errata_row(meta_only_bc, strict_canary=True), [])
+
+        # Generic future hash_keyed_no_verbatim audit (e.g. GAIA test split) passes cleanly
+        clean_gaia = _valid_row(
+            erratum_id="SSR-2026-GAIA-001",
+            audit_id="gaia-audit-2026",
+            domain="ai_benchmark",
+            target_id="gaia-001",
+            locator="task_hash:abc123",
+            severity="T1_CRITICAL",
+            category="brittle_exact_match_grader",
+            action="patch_harness",
+            summary="Hash-keyed task fails numeric formatting equivalence under official scorer.",
+            evidence={"observed": "format_mismatch=currency_symbol", "source_sha256": "c" * 63 + "d"},
+            canary_policy="hash_keyed_no_verbatim",
+        )
+        self.assertEqual(validate_errata_row(clean_gaia, strict_canary=True), [])
+
+    def test_09_spot_audit_gate_all_five_branches_and_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            ids = [f"item-{i}" for i in range(1, 11)]
+            pkt = p / "SPOT_AUDIT_10.json"
+            pkt.write_text(json.dumps({"seed": 20261212, "selected_ids": ids}) + "\n", encoding="utf-8")
+
+            def make_md(verdicts: list[tuple[bool, bool, bool]]) -> Path:
+                chunks = ["# Spot Audit Packet\n"]
+                for idx, (iid, (c, b, o)) in enumerate(zip(ids, verdicts), 1):
+                    chunks.append(f"## Item {idx}/10: `item={iid}`\n")
+                    chunks.append(
+                        f"- **Human spot-audit decision:** "
+                        f"`[{'x' if c else ' '}] Confirm defect`  "
+                        f"`[{'x' if b else ' '}] Downgrade to borderline`  "
+                        f"`[{'x' if o else ' '}] Overturn to valid`  Notes: ____________\n"
+                    )
+                mp = p / f"pkt_{abs(hash(tuple(verdicts)))}.md"
+                mp.write_text("\n".join(chunks), encoding="utf-8")
+                return mp
+
+            # 1. 0/10 unreviewed -> HOLD_INCOMPLETE (exit 2)
+            r0 = score_spot_audit_packet(make_md([(False, False, False)] * 10), pkt)
+            self.assertEqual((r0["gate_status"], r0["exit_code"], r0["reviewed_count"]), ("HOLD_INCOMPLETE", 2, 0))
+
+            # 2. 10/10 confirmed -> PASS_UNLOCK_UPSTREAM (exit 0)
+            r10 = score_spot_audit_packet(make_md([(True, False, False)] * 10), pkt)
+            self.assertEqual((r10["gate_status"], r10["exit_code"], r10["confirmed_count"]), ("PASS_UNLOCK_UPSTREAM", 0, 10))
+
+            # 3. 9/10 confirmed + 1 borderline -> PASS_UNLOCK_UPSTREAM (exit 0)
+            r9 = score_spot_audit_packet(make_md([(True, False, False)] * 9 + [(False, True, False)]), pkt)
+            self.assertEqual((r9["gate_status"], r9["exit_code"], r9["borderline_count"]), ("PASS_UNLOCK_UPSTREAM", 0, 1))
+
+            # 4. 8/10 confirmed + 2 overturned -> FAIL_REQUIRES_REAUDIT (exit 1)
+            r8 = score_spot_audit_packet(make_md([(True, False, False)] * 8 + [(False, False, True)] * 2), pkt)
+            self.assertEqual((r8["gate_status"], r8["exit_code"], r8["overturned_count"]), ("FAIL_REQUIRES_REAUDIT", 1, 2))
+
+            # 5. Double-checked item -> HOLD_AMBIGUOUS (exit 2)
+            ra = score_spot_audit_packet(make_md([(True, True, False)] + [(True, False, False)] * 9), pkt)
+            self.assertEqual((ra["gate_status"], ra["exit_code"], ra["ambiguous_count"]), ("HOLD_AMBIGUOUS", 2, 1))
+
+            # Receipt writer enforces YYYY-MM-DD and finalized gate_status
+            out_r = write_spot_audit_receipt(r9, p / "RECEIPT.json", reviewed_date="2026-12-12")
+            saved = json.loads(out_r.read_text(encoding="utf-8"))
+            self.assertEqual(saved["reviewed_date"], "2026-12-12")
+            self.assertNotIn("exit_code", saved)
+            with self.assertRaises(ValueError):
+                write_spot_audit_receipt(r0, p / "BAD.json", reviewed_date="2026-12-12")
+
+    def test_10_receipts_index_fail_closed_and_dates_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td) / "demo-audit-2026"
+            bdir.mkdir()
+            (bdir / "summary.json").write_text(
+                json.dumps({"audit_id": "demo-audit-2026", "release_version": "1.0.1", "verified_date": "2026-12-12"}) + "\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            (bdir / "errata_rows.jsonl").write_text(
+                json.dumps(_valid_row(audit_id="demo-audit-2026")) + "\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            dp = build_frictionless_datapackage(
+                bdir,
+                name="demo-audit-2026",
+                title="Demo Audit",
+                description="Demo bundle",
+                version="1.0.1",
+                created_date="2026-12-12",
+            )
+            (bdir / "datapackage.json").write_text(json.dumps(dp, indent=2) + "\n", encoding="utf-8", newline="\n")
+            write_sha256sums(bdir)
+
+            idx = build_receipts_index([bdir], strict_canary=True)
+            self.assertEqual(idx["schema_version"], "ssr-receipts-index-v1")
+            self.assertEqual(idx["verifier_version"], __version__)
+            self.assertEqual(idx["total_bundles"], 1)
+            self.assertEqual(idx["total_rows"], 1)
+            self.assertEqual(idx["bundles"][0]["release_url"], "https://github.com/thisisntjon/demo-audit-2026/releases/tag/v1.0.1")
+            self.assertNotIn(str(bdir), json.dumps(idx))
+
+            # Tamper -> receipts_index MUST fail closed
+            (bdir / "errata_rows.jsonl").write_text(
+                json.dumps(_valid_row(audit_id="demo-audit-2026", summary="Tampered.")) + "\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            with self.assertRaises(ValueError):
+                build_receipts_index([bdir], strict_canary=True)
 
 
 if __name__ == "__main__":
