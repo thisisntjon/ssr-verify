@@ -33,3 +33,9 @@ ssr-audit-pack --help
 ## License
 
 MIT (core `ssr-verify` keeps `dependencies = []`, zero GPL or PolyForm dependencies).
+
+## v1.1.1 export correction
+
+The hash-keyed schema and optional packager reject the same eight forbidden prompt/answer keys, case-insensitively and at nested depths. The BrowseComp assembler uses a fixed metadata-and-prose allowlist rather than trying to redact answers out of free-form rationales. It exports v1.0.1 and refuses to overwrite an existing release directory.
+
+Key and token checks do not establish general paraphrase detection. The BrowseComp export boundary prevents those source fields from being copied; neither the schema nor the generator independently verifies an audit judgment. The release assembler needs pandas only for its spreadsheet-audit branch, not for BrowseComp.

@@ -57,6 +57,8 @@ FORBIDDEN_HASH_KEYED_KEYS = {
     "gold_answer",
     "answer_text",
     "verbatim_prompt",
+    "question_prompt",
+    "plaintext_answer",
 }
 
 FORBIDDEN_URL_TOKENS = (

@@ -16,14 +16,13 @@ release directories under SSR_RELEASE_ROOT (default: ./errata-releases), each co
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
 import sys
 from pathlib import Path
 from typing import Any
-
-import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -57,6 +56,7 @@ def _write_common_docs(
     colophon_body: str,
     exclusions_body: str,
     data_license: str = "CC-BY-4.0",
+    release_date: str = RELEASE_DATE,
 ) -> None:
     (bdir / "AI_COLOPHON.md").write_text(colophon_body.strip() + "\n", encoding="utf-8", newline="\n")
     (bdir / "BENIGN_EXCLUSIONS.md").write_text(exclusions_body.strip() + "\n", encoding="utf-8", newline="\n")
@@ -74,7 +74,7 @@ def _write_common_docs(
         "cff-version: 1.2.0\n"
         f'title: "{title}"\n'
         f'version: "{version}"\n'
-        f'date-released: "{RELEASE_DATE}"\n'
+        f'date-released: "{release_date}"\n'
         f'license: "{data_license}"\n'
         'url: "https://simoneresearch.com/errata/"\n'
         "authors:\n"
@@ -86,7 +86,7 @@ def _write_common_docs(
     )
 
 
-def _finalize_bundle(bdir: Path, name: str, title: str, description: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
+def _finalize_bundle(bdir: Path, name: str, title: str, description: str, rows: list[dict[str, Any]], *, version: str = "1.0.0", release_date: str = RELEASE_DATE) -> dict[str, Any]:
     rows_path = bdir / "errata_rows.jsonl"
     with rows_path.open("w", encoding="utf-8", newline="\n") as fh:
         for r in rows:
@@ -100,9 +100,9 @@ def _finalize_bundle(bdir: Path, name: str, title: str, description: str, rows: 
         name=name,
         title=title,
         description=description,
-        version="1.0.0",
+        version=version,
         data_license="CC-BY-4.0",
-        created_date=RELEASE_DATE,
+        created_date=release_date,
     )
     (bdir / "datapackage.json").write_text(json.dumps(dp, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
     write_sha256sums(bdir)
@@ -366,131 +366,139 @@ def build_livecodebench() -> dict[str, Any]:
     )
 
 
+BROWSECOMP_RELEASE_VERSION = "1.0.1"
+BROWSECOMP_RELEASE_DATE = "2026-12-12"
+BROWSECOMP_CATEGORY_SUMMARIES = {
+    "CONTRADICTORY_FALSE_CONSTRAINT": "A constraint was classified as contradictory or false.",
+    "BRITTLE_EXACT_MATCH_GRADER": "The answer-matching rule was classified as brittle.",
+    "UNVERIFIABLE_DEAD_SOURCE": "The supporting source could not be verified.",
+    "NON_UNIQUE_MULTIPLE_VALID": "The constraints were classified as admitting multiple valid answers.",
+    "TEMPORAL_DRIFT": "The answer was classified as dependent on a changing fact.",
+}
+BROWSECOMP_WITHHELD_NOTICE = "Benchmark wording, paraphrases, answers, entities and source clues are withheld. This record carries classification metadata and hashes only."
+
+
+def browsecomp_public_row(item: dict[str, Any]) -> dict[str, Any] | None:
+    """Export only typed identifiers, hashes, fixed classifications and static prose.
+
+    Do not copy or redact free-form inputs: even a paraphrase can reveal an item.
+    This is an export boundary, not independent re-verification of audit findings.
+    """
+    tax = item["error_taxonomy"]
+    verdict = str(tax.get("primary_verdict") or "VERIFIED_VALID")
+    if verdict == "VERIFIED_VALID":
+        return None
+    if verdict not in BROWSECOMP_CATEGORY_SUMMARIES:
+        raise ValueError("Unknown BrowseComp classification; export refused")
+    target_id = str(item["id"])
+    if not re.fullmatch(r"BC-[0-9]{4}", target_id):
+        raise ValueError("Invalid BrowseComp item identifier")
+    row_index = item["row_index"]
+    if not isinstance(row_index, int) or isinstance(row_index, bool) or row_index < 0:
+        raise ValueError("Invalid BrowseComp row index")
+    stratum = str(item["stratum"])
+    if stratum not in {"A_probability", "B_targeted"}:
+        raise ValueError("Unknown BrowseComp stratum; export refused")
+    problem_hash = str(item.get("problem_sha256") or "")
+    answer_hash = str(item.get("answer_sha256") or "")
+    for digest in (problem_hash, answer_hash):
+        if not re.fullmatch(r"[0-9a-f]{64}", digest) or len(set(digest)) == 1:
+            raise ValueError("Invalid BrowseComp SHA-256")
+    substantive = tax.get("substantive_defect")
+    if not isinstance(substantive, bool):
+        raise ValueError("BrowseComp substantive_defect must be boolean")
+    action = "patch_harness" if verdict == "BRITTLE_EXACT_MATCH_GRADER" else "exclude"
+    return {
+        "erratum_id": f"SSR-2026-{target_id}",
+        "audit_id": "browsecomp-audit-2026",
+        "domain": "ai_benchmark",
+        "target_id": target_id,
+        "target_uri": "https://github.com/openai/simple-evals",
+        "locator": f"row:{row_index}",
+        "severity": "T1_CRITICAL" if substantive else "T3_MINOR",
+        "category": verdict.lower(),
+        "action": action,
+        "summary": BROWSECOMP_CATEGORY_SUMMARIES[verdict],
+        "evidence": {
+            "observed": f"Audit classification: {verdict}; substantive_defect={str(substantive).lower()}.",
+            "expected_or_rule": BROWSECOMP_WITHHELD_NOTICE,
+            "source_sha256": problem_hash,
+            "verifier_cmd": f"ssr-verify check browsecomp-audit-2026-v{BROWSECOMP_RELEASE_VERSION}",
+        },
+        "canary_policy": "hash_keyed_no_verbatim",
+        "license": "CC-BY-4.0",
+        "verified_date": RELEASE_DATE,
+        "metadata": {
+            "row_index": row_index,
+            "stratum": stratum,
+            "answer_sha256": answer_hash,
+            "substantive_defect": substantive,
+        },
+    }
+
+
+def _browsecomp_percentage(value: Any) -> float | int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 0 <= value <= 100:
+        raise ValueError("BrowseComp aggregate must be a finite numeric percentage")
+    return value
+
+
 def build_browsecomp() -> dict[str, Any]:
     src = WORKSPACE_ROOT / "browsecomp-audit-2026"
-    bdir = RELEASE_ROOT / "browsecomp-audit-2026-v1.0.0"
-    if bdir.exists():
-        shutil.rmtree(bdir)
-    bdir.mkdir(parents=True)
-
+    bdir = RELEASE_ROOT / f"browsecomp-audit-2026-v{BROWSECOMP_RELEASE_VERSION}"
+    # Release preparation never silently replaces an existing artifact.
+    bdir.mkdir(parents=True, exist_ok=False)
     pub = json.loads((src / "data/audit_100_public.json").read_text(encoding="utf-8"))
     st = json.loads((src / "data/audit_summary_stats.json").read_text(encoding="utf-8"))
-
-    rows: list[dict[str, Any]] = []
-    overlay_rows: list[dict[str, Any]] = []
-
-    for item in pub["items"]:
-        tax = item["error_taxonomy"]
-        verdict = str(tax.get("primary_verdict") or "VERIFIED_VALID")
-        if verdict == "VERIFIED_VALID":
-            continue
-
-        # STRICT CANARY FIREWALL: scrub literal gold_answer from rationale before emitting public row!
-        gold_raw = str(item.get("gold_answer") or "").strip()
-        rationale = str(tax.get("verdict_rationale") or "")
-        if gold_raw and len(gold_raw) >= 3:
-            rationale = re.sub(re.escape(gold_raw), "<HASHED_GOLD>", rationale, flags=re.I)
-
-        substantive = bool(tax.get("substantive_defect"))
-        sev = "T1_CRITICAL" if substantive else "T3_MINOR"
-        action = "exclude" if verdict in ("CONTRADICTORY_FALSE_CONSTRAINT", "NON_UNIQUE_MULTIPLE_VALID", "UNVERIFIABLE_DEAD_SOURCE", "TEMPORAL_DRIFT") else "patch_harness"
-        cat = verdict.lower()
-
-        row = {
-            "erratum_id": f"SSR-2026-{item['id']}",
-            "audit_id": "browsecomp-audit-2026",
-            "domain": "ai_benchmark",
-            "target_id": item["id"],
-            "target_uri": "https://github.com/openai/simple-evals",
-            "locator": f"row:{item['row_index']} ({item['topic']})",
-            "severity": sev,
-            "category": cat,
-            "action": action,
-            "summary": _clean_text(rationale, 360),
-            "evidence": {
-                "observed": _clean_text(
-                    f"verdict={verdict} | tags={','.join(tax.get('all_defect_tags') or [])} | confidence={tax.get('confidence')}",
-                    360,
-                ),
-                "expected_or_rule": _clean_text(
-                    f"canary-safe paraphrase: {item.get('prompt_summary_canary_safe', '')}",
-                    280,
-                ),
-                "source_sha256": str(item.get("problem_sha256") or ""),
-                "verifier_cmd": f"ssr-verify check browsecomp-audit-2026-v1.0.0",
-            },
-            "canary_policy": "hash_keyed_no_verbatim",
-            "license": "CC-BY-4.0",
-            "verified_date": RELEASE_DATE,
-            "metadata": {
-                "row_index": int(item["row_index"]),
-                "stratum": str(item["stratum"]),
-                "topic": str(item["topic"]),
-                "answer_sha256": str(item.get("answer_sha256") or ""),
-                "substantive_defect": substantive,
-            },
-        }
-        rows.append(row)
-        overlay_rows.append({
-            "item_id": str(item["row_index"]),
-            "erratum_id": row["erratum_id"],
-            "problem_sha256": str(item.get("problem_sha256") or ""),
-            "answer_sha256": str(item.get("answer_sha256") or ""),
-            "action": action,
-            "category": cat,
-            "severity": sev,
-        })
-
-    with (bdir / "overlay_browsecomp.jsonl").open("w", encoding="utf-8", newline="\n") as fh:
-        for ov in overlay_rows:
-            fh.write(json.dumps(ov, ensure_ascii=False) + "\n")
-
+    rows = [row for item in pub["items"] if (row := browsecomp_public_row(item)) is not None]
+    overlay_rows = [{
+        "item_id": str(row["metadata"]["row_index"]),
+        "erratum_id": row["erratum_id"],
+        "problem_sha256": row["evidence"]["source_sha256"],
+        "answer_sha256": row["metadata"]["answer_sha256"],
+        "action": row["action"], "category": row["category"], "severity": row["severity"],
+    } for row in rows]
+    (bdir / "overlay_browsecomp.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in overlay_rows), encoding="utf-8", newline="\n")
     ht = st["population_horvitz_thompson_from_stratum_a"]
     summary = {
-        "audit_id": "browsecomp-audit-2026",
-        "release_version": "1.0.0",
-        "verified_date": RELEASE_DATE,
-        "canary_compliant": True,
-        "contains_verbatim_prompts": False,
-        "contains_plaintext_answers": False,
-        "population_N": 1266,
-        "sample_N": 100,
-        "stratum_a_probability_n": 60,
-        "stratum_b_targeted_n": 40,
+        "audit_id": "browsecomp-audit-2026", "release_version": BROWSECOMP_RELEASE_VERSION,
+        "verified_date": RELEASE_DATE, "canary_compliant": True,
+        "contains_verbatim_prompts": False, "contains_prompt_paraphrases": False,
+        "contains_plaintext_answers": False, "population_N": 1266, "sample_N": 100,
+        "stratum_a_probability_n": 60, "stratum_b_targeted_n": 40,
         "defective_rows_exported": len(rows),
-        "pop_any_defect_pct": ht["any_defect"]["rate_pct"],
-        "pop_any_defect_ci95_pct": [ht["any_defect"]["ci95_low_pct"], ht["any_defect"]["ci95_high_pct"]],
-        "pop_substantive_defect_pct": ht["substantive_defect"]["rate_pct"],
-        "pop_substantive_defect_ci95_pct": [ht["substantive_defect"]["ci95_low_pct"], ht["substantive_defect"]["ci95_high_pct"]],
+        "pop_any_defect_pct": _browsecomp_percentage(ht["any_defect"]["rate_pct"]),
+        "pop_any_defect_ci95_pct": [_browsecomp_percentage(ht["any_defect"]["ci95_low_pct"]), _browsecomp_percentage(ht["any_defect"]["ci95_high_pct"])],
+        "pop_substantive_defect_pct": _browsecomp_percentage(ht["substantive_defect"]["rate_pct"]),
+        "pop_substantive_defect_ci95_pct": [_browsecomp_percentage(ht["substantive_defect"]["ci95_low_pct"]), _browsecomp_percentage(ht["substantive_defect"]["ci95_high_pct"])],
     }
     (bdir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8", newline="\n")
-
     _write_common_docs(
-        bdir,
-        slug="browsecomp-audit-2026",
-        title="BrowseComp Stratified Primary-Source Audit (2026)",
-        version="1.0.0",
+        bdir, slug="browsecomp-audit-2026", title="BrowseComp Stratified Primary-Source Audit (2026)",
+        version=BROWSECOMP_RELEASE_VERSION, release_date=BROWSECOMP_RELEASE_DATE,
         colophon_body=(
             "# AI Engineering Colophon (BrowseComp Audit 2026)\n\n"
-            "- **Canary Protection:** Strictly zero verbatim BrowseComp prompts, zero plaintext gold answers, and zero canary GUID strings appear in this bundle; items are keyed solely by row index and SHA-256 hashes.\n"
-            "- **Deterministic Verification:** Primary-source URL checks (`643` URLs across `538` atomic constraints), `openai/simple-evals` regex audit (`0/7` valid formats), and Horvitz-Thompson population estimation ran deterministically."
+            "- Jonathan Simone directed AI-assisted audit and export work.\n"
+            "- The public export contains row identifiers, hashes, classifications and fixed category descriptions. Benchmark wording, paraphrases, answers, entities and source clues are withheld.\n"
+            "- v1.0.1 corrects an export defect in v1.0.0 that exposed paraphrases and clues. The audit classifications and numerical estimates are preserved; this packaging correction is not a new audit or independent reproduction."
         ),
         exclusions_body=(
             "# Benign Exclusions (BrowseComp Audit 2026)\n\n"
             "- `43 / 100` audited items passed as `VERIFIED_VALID` and are excluded from `errata_rows.jsonl`.\n"
-            "- `3 / 100` exact-match-hygiene-only items (`T3_MINOR`, `patch_harness`) are explicitly separated from `54 / 100` substantive factual/uniqueness defects."
+            "- `3 / 100` exact-match-hygiene-only items (`T3_MINOR`, `patch_harness`) are separated from `54 / 100` substantive defects."
         ),
     )
     return _finalize_bundle(
-        bdir,
-        name="browsecomp-audit-2026",
-        title="BrowseComp Canary-Safe Defect Audit (2026)",
-        description="Canary-compliant hash-keyed defect audit and overlay for BrowseComp (N=100 of 1,266).",
-        rows=rows,
+        bdir, name="browsecomp-audit-2026", title="BrowseComp Metadata-Only Defect Audit (2026)",
+        description="Hash-keyed classification metadata and overlay for BrowseComp (N=100 of 1,266); benchmark text and clues withheld.",
+        rows=rows, version=BROWSECOMP_RELEASE_VERSION, release_date=BROWSECOMP_RELEASE_DATE,
     )
 
 
 def build_opensci_xlsx() -> dict[str, Any]:
+    import pandas as pd
+
     src = WORKSPACE_ROOT / "opensci-xlsx-errata-2026" / "data"
     bdir = RELEASE_ROOT / "opensci-xlsx-errata-2026-v1.0.0"
     if bdir.exists():

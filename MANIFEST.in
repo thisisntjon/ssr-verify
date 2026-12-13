@@ -1,0 +1,3 @@
+include scripts/build_release_bundles.py
+recursive-include schemas *.json
+recursive-include docs *.md

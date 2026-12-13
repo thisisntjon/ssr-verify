@@ -325,7 +325,7 @@ def _flatten_errata_v1_row(row: Mapping[str, Any]) -> dict[str, Any]:
         def _scan_forbidden(obj: Any) -> None:
             if isinstance(obj, Mapping):
                 for k, v in obj.items():
-                    if str(k) in FORBIDDEN_CANARY_KEYS:
+                    if str(k).lower() in FORBIDDEN_CANARY_KEYS:
                         raise ValueError(
                             f"Canary firewall: key {k!r} forbidden under hash_keyed_no_verbatim"
                         )
