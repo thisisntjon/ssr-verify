@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import urllib.parse
 import urllib.request
@@ -10,8 +11,10 @@ from typing import Any
 
 from ssr_verify import __version__
 from ssr_verify.schema import (
+    FORBIDDEN_HASH_KEYED_KEYS,
     contains_forbidden_canary,
     find_clock_violations,
+    redact_pii,
     sha256_file,
     validate_errata_row,
 )
@@ -45,12 +48,12 @@ def check_bundle(
         )
 
     if not bundle_path.is_dir():
-        return {"ok": False, "issues": [f"Bundle path does not exist: {bundle_path}"]}
+        return {"ok": False, "issues": [f"Bundle path does not exist: {redact_pii(str(bundle_path))}"]}
 
     # 1. Verify SHA256SUMS.txt if present
     sums_path = bundle_path / "SHA256SUMS.txt"
     if sums_path.exists():
-        for lineno, line in enumerate(sums_path.read_text(encoding="utf-8").splitlines(), 1):
+        for lineno, line in enumerate(sums_path.read_text(encoding="utf-8-sig").splitlines(), 1):
             s = line.strip()
             if not s:
                 continue
@@ -74,7 +77,7 @@ def check_bundle(
     dp_path = bundle_path / "datapackage.json"
     if dp_path.exists():
         try:
-            dp = json.loads(dp_path.read_text(encoding="utf-8"))
+            dp = json.loads(dp_path.read_text(encoding="utf-8-sig"))
             if enforce_clock_policy:
                 clocks = find_clock_violations(json.dumps(dp))
                 if clocks:
@@ -93,28 +96,38 @@ def check_bundle(
                     if sha256_file(fpath) != h_decl.split(":", 1)[1].lower():
                         issues.append(f"datapackage.json sha256 mismatch on {rel}")
         except Exception as exc:
-            issues.append(f"datapackage.json parse error: {exc}")
+            issues.append(f"datapackage.json parse error: {type(exc).__name__}")
 
     # 3. Validate all errata_rows*.jsonl files
+    has_hash_keyed = False
     for jf in sorted(bundle_path.glob("errata_rows*.jsonl")):
-        sub_issues, sub_rows = _collect_file_issues(
+        sub_issues, sub_rows, sub_hk = _collect_file_issues(
             jf,
             enforce_clock_policy=enforce_clock_policy,
             strict_canary=strict_canary,
         )
         rows_checked += sub_rows
+        has_hash_keyed = has_hash_keyed or sub_hk
         issues.extend(sub_issues)
 
-    # 4. Global canary sweep across ALL text/json files in bundle
+    # 4. Global canary sweep across ALL text/json/csv files in bundle (utf-8-sig strips BOM)
     for fpath in sorted(bundle_path.rglob("*")):
         if not fpath.is_file() or fpath.suffix.lower() not in (".json", ".jsonl", ".csv", ".md", ".txt"):
             continue
         if fpath.stat().st_size > 20 * 1024 * 1024:
             continue
-        txt = fpath.read_text(encoding="utf-8", errors="ignore")
+        rel = fpath.relative_to(bundle_path).as_posix()
+        txt = fpath.read_text(encoding="utf-8-sig", errors="ignore")
         if contains_forbidden_canary(txt):
-            rel = fpath.relative_to(bundle_path).as_posix()
             issues.append(f"Canary firewall detected forbidden GUID in {rel}")
+        if has_hash_keyed and fpath.suffix.lower() == ".csv":
+            with fpath.open("r", encoding="utf-8-sig", newline="", errors="ignore") as cfh:
+                header = next(csv.reader(cfh), [])
+            for col in header:
+                if col.strip().lower() in FORBIDDEN_HASH_KEYED_KEYS:
+                    issues.append(
+                        f"Canary firewall blocked forbidden CSV header {col.strip()!r} in {rel} under hash_keyed_no_verbatim"
+                    )
 
     return {
         "ok": len(issues) == 0,
@@ -131,20 +144,23 @@ def _collect_file_issues(
     path: Path,
     enforce_clock_policy: bool = True,
     strict_canary: bool = False,
-) -> tuple[list[str], int]:
+) -> tuple[list[str], int, bool]:
     issues: list[str] = []
     rows_checked = 0
+    has_hash_keyed = False
     if path.suffix.lower() == ".jsonl":
-        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        for lineno, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
             s = line.strip()
             if not s:
                 continue
             try:
                 row = json.loads(s)
             except json.JSONDecodeError as exc:
-                issues.append(f"{path.name}:{lineno} malformed JSON: {exc}")
+                issues.append(f"{path.name}:{lineno} malformed JSON: {exc.msg} (col {exc.colno})")
                 continue
             rows_checked += 1
+            if isinstance(row, dict) and row.get("canary_policy") == "hash_keyed_no_verbatim":
+                has_hash_keyed = True
             for err in validate_errata_row(
                 row,
                 enforce_clock_policy=enforce_clock_policy,
@@ -152,10 +168,12 @@ def _collect_file_issues(
             ):
                 issues.append(f"{path.name}:{lineno} ({row.get('erratum_id', '?')}): {err}")
     elif path.suffix.lower() == ".json":
-        obj = json.loads(path.read_text(encoding="utf-8"))
+        obj = json.loads(path.read_text(encoding="utf-8-sig"))
         rows = obj if isinstance(obj, list) else obj.get("rows", [obj])
         for idx, row in enumerate(rows):
             rows_checked += 1
+            if isinstance(row, dict) and row.get("canary_policy") == "hash_keyed_no_verbatim":
+                has_hash_keyed = True
             for err in validate_errata_row(
                 row,
                 enforce_clock_policy=enforce_clock_policy,
@@ -164,7 +182,7 @@ def _collect_file_issues(
                 issues.append(f"{path.name}[{idx}]: {err}")
     else:
         issues.append(f"Unsupported single-file format: {path.suffix}")
-    return issues, rows_checked
+    return issues, rows_checked, has_hash_keyed
 
 
 def _check_single_file(
@@ -172,7 +190,7 @@ def _check_single_file(
     enforce_clock_policy: bool = True,
     strict_canary: bool = False,
 ) -> dict[str, Any]:
-    issues, rows_checked = _collect_file_issues(
+    issues, rows_checked, _ = _collect_file_issues(
         path,
         enforce_clock_policy=enforce_clock_policy,
         strict_canary=strict_canary,

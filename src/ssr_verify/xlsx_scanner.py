@@ -8,6 +8,7 @@ Supports JSON and SARIF 2.1.0 output for CI and editorial intake gates.
 from __future__ import annotations
 
 import concurrent.futures
+import errno
 import hashlib
 import io
 import json
@@ -20,6 +21,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
+from ssr_verify import __version__
 from ssr_verify.schema import redact_pii
 
 NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
@@ -83,6 +85,92 @@ def _split_ref(ref: str):
     if not m:
         return None
     return m.group(1), _col_to_idx(m.group(2)), m.group(3), int(m.group(4))
+
+
+def _parse_cell_range(ref_expr: str | None) -> list[tuple[int, int, int, int]]:
+    """Parse an OOXML A1 cell or rectangular range into normalized (r1, c1, r2, c2) tuples."""
+    if not ref_expr:
+        return []
+    ranges: list[tuple[int, int, int, int]] = []
+    for token in ref_expr.strip().split():
+        parts = token.split(":")
+        if len(parts) == 1:
+            p1 = _split_ref(parts[0].upper())
+            if not p1:
+                continue
+            r1, c1 = p1[3], p1[1]
+            if r1 >= 1 and c1 >= 1:
+                ranges.append((r1, c1, r1, c1))
+        elif len(parts) == 2:
+            p1 = _split_ref(parts[0].upper())
+            p2 = _split_ref(parts[1].upper())
+            if not p1 or not p2:
+                continue
+            r1, c1 = p1[3], p1[1]
+            r2, c2 = p2[3], p2[1]
+            if r1 >= 1 and c1 >= 1 and r2 >= 1 and c2 >= 1:
+                ranges.append((min(r1, r2), min(c1, c2), max(r1, r2), max(c1, c2)))
+    return ranges
+
+
+class _RangeFormulaIndex:
+    """Fast per-worksheet index of (r1, c1, r2, c2) formula ranges for array/shared formulas."""
+
+    __slots__ = ("_by_col", "_active_multi", "_all", "_last_row", "_monotonic")
+
+    def __init__(self) -> None:
+        self._by_col: dict[int, list[tuple[int, int, tuple[str, str]]]] = {}
+        self._active_multi: list[tuple[int, int, int, int, tuple[str, str]]] = []
+        self._all: list[tuple[int, int, int, int, tuple[str, str]]] = []
+        self._last_row = 0
+        self._monotonic = True
+
+    def __bool__(self) -> bool:
+        return bool(self._all)
+
+    def add(self, r1: int, c1: int, r2: int, c2: int, anchor_ref: str, formula: str) -> None:
+        payload = (anchor_ref, formula)
+        entry = (r1, c1, r2, c2, payload)
+        self._all.append(entry)
+        if c1 == c2:
+            col_list = self._by_col.get(c1)
+            if col_list is None:
+                self._by_col[c1] = [(r1, r2, payload)]
+            else:
+                col_list.append((r1, r2, payload))
+        else:
+            self._active_multi.append(entry)
+
+    def advance_row(self, r_idx: int) -> None:
+        if r_idx < self._last_row:
+            self._monotonic = False
+            return
+        if r_idx > self._last_row:
+            self._last_row = r_idx
+            if self._active_multi:
+                self._active_multi = [rng for rng in self._active_multi if rng[2] >= r_idx]
+
+    def find(self, r_idx: int, c_idx: int) -> tuple[str, str] | None:
+        col_list = self._by_col.get(c_idx)
+        if col_list:
+            if self._monotonic and len(col_list) > 8:
+                col_list = [item for item in col_list if item[1] >= r_idx]
+                self._by_col[c_idx] = col_list
+            for r1, r2, payload in reversed(col_list):
+                if r1 <= r_idx <= r2:
+                    return payload
+        multi = self._active_multi if self._monotonic else self._all
+        for r1, c1, r2, c2, payload in multi:
+            if r1 <= r_idx <= r2 and c1 <= c_idx <= c2:
+                return payload
+        return None
+
+    def find_any(self, r_idx: int, c_idx: int) -> tuple[str, str] | None:
+        """Full lookup independent of XML cell order (used on pending_errors post-pass)."""
+        for r1, c1, r2, c2, payload in self._all:
+            if r1 <= r_idx <= r2 and c1 <= c_idx <= c2:
+                return payload
+        return None
 
 
 def _shift_formula(anchor_formula: str, anchor_ref: str, target_ref: str) -> str:
@@ -398,6 +486,8 @@ def scan_xlsx_bytes(
                 continue
 
             shared_anchors: dict[str, tuple[str, str]] = {}
+            array_ranges = _RangeFormulaIndex()
+            shared_ranges = _RangeFormulaIndex()
             col_headers: dict[int, list[str]] = defaultdict(list)
             row_labels: dict[int, list[str]] = defaultdict(list)
             col_num_counts: Counter[int] = Counter()
@@ -424,6 +514,11 @@ def scan_xlsx_bytes(
                 c_idx = _col_to_idx(ref[:i])
                 result["total_cells"] += 1
 
+                if array_ranges:
+                    array_ranges.advance_row(r_idx)
+                if shared_ranges:
+                    shared_ranges.advance_row(r_idx)
+
                 ctype = attrib.get("t", "n")
                 s_attr = attrib.get("s")
                 is_date_style = bool(date_xf_str and s_attr and s_attr in date_xf_str)
@@ -443,19 +538,44 @@ def scan_xlsx_bytes(
                 if has_formula:
                     result["formula_cells"] += 1
                     f_type = f_el.attrib.get("t")
+                    f_ref_attr = f_el.attrib.get("ref")
                     raw_f = (f_el.text or "").strip()
                     if f_type == "shared":
                         si = f_el.attrib.get("si")
                         if raw_f and si is not None:
                             shared_anchors[si] = (ref, raw_f)
                             f_text = raw_f
+                            if f_ref_attr:
+                                for r1, c1, r2, c2 in _parse_cell_range(f_ref_attr):
+                                    if not (r1 == r2 == r_idx and c1 == c2 == c_idx):
+                                        shared_ranges.add(r1, c1, r2, c2, ref, raw_f)
+                        elif raw_f and f_ref_attr:
+                            f_text = raw_f
+                            for r1, c1, r2, c2 in _parse_cell_range(f_ref_attr):
+                                if not (r1 == r2 == r_idx and c1 == c2 == c_idx):
+                                    array_ranges.add(r1, c1, r2, c2, ref, raw_f)
                         elif si is not None and si in shared_anchors:
                             anc_ref, anc_f = shared_anchors[si]
                             f_text = _shift_formula(anc_f, anc_ref, ref)
                         else:
-                            f_text = "<shared_unresolved>"
+                            hit = shared_ranges.find(r_idx, c_idx) if shared_ranges else None
+                            if hit is not None:
+                                anc_ref, anc_f = hit
+                                f_text = _shift_formula(anc_f, anc_ref, ref)
+                            else:
+                                f_text = "<shared_unresolved>"
                     else:
                         f_text = raw_f
+                        if f_type in ("array", "dataTable") and f_ref_attr:
+                            for r1, c1, r2, c2 in _parse_cell_range(f_ref_attr):
+                                if not (r1 == r2 == r_idx and c1 == c2 == c_idx):
+                                    array_ranges.add(r1, c1, r2, c2, ref, raw_f)
+                elif array_ranges:
+                    hit = array_ranges.find(r_idx, c_idx)
+                    if hit is not None:
+                        has_formula = True
+                        f_text = hit[1]
+                        result["formula_cells"] += 1
 
                 val_str: str | None = None
                 if ctype == "s":
@@ -506,6 +626,22 @@ def scan_xlsx_bytes(
             sh_t1 = 0
             sh_saved = 0
             for ref, c_idx, r_idx, err_code, has_f, f_text, src_kind in pending_errors:
+                if not has_f:
+                    if array_ranges:
+                        hit = array_ranges.find_any(r_idx, c_idx)
+                        if hit is not None:
+                            has_f = True
+                            f_text = hit[1]
+                            result["formula_cells"] += 1
+                    if not has_f and shared_ranges:
+                        hit = shared_ranges.find_any(r_idx, c_idx)
+                        if hit is not None:
+                            has_f = True
+                            f_text = _shift_formula(hit[1], hit[0], ref)
+                elif f_text == "<shared_unresolved>" and shared_ranges:
+                    hit = shared_ranges.find_any(r_idx, c_idx)
+                    if hit is not None:
+                        f_text = _shift_formula(hit[1], hit[0], ref)
                 tier, category, excl = classify_error_cell(
                     err_code=err_code,
                     has_formula=has_f,
@@ -579,7 +715,7 @@ def scan_xlsx_file(path: Path, max_file_bytes: int = 25 * 1024 * 1024) -> dict[s
     size = path.stat().st_size
     if size > max_file_bytes:
         return {
-            "file": str(path),
+            "file": path.name,
             "bytes": size,
             "zip_ok": False,
             "parse_error": "oversize_gt_max_bytes",
@@ -599,7 +735,7 @@ def scan_path(target: Path, workers: int = 8) -> dict[str, Any]:
             p for p in target.rglob("*") if p.is_file() and p.suffix.lower() in (".xlsx", ".xlsm")
         )
     else:
-        raise FileNotFoundError(f"Path not found: {target}")
+        raise FileNotFoundError(errno.ENOENT, "Path not found", str(target))
 
     results: list[dict[str, Any]] = []
     if len(files) <= 2 or workers <= 1:
@@ -674,7 +810,7 @@ def to_sarif(scan_summary: dict[str, Any]) -> dict[str, Any]:
                 "tool": {
                     "driver": {
                         "name": "ssr-verify",
-                        "version": "1.0.0",
+                        "version": __version__,
                         "informationUri": "https://simoneresearch.com/errata/",
                         "rules": [rules_seen[k] for k in sorted(rules_seen)],
                     }

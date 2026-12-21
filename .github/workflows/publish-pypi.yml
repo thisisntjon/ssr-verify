@@ -1,14 +1,9 @@
 name: Publish to PyPI
 
 on:
-  release:
-    types: [published]
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: "Verified git tag to build and publish (e.g. v1.2.0)"
-        required: true
-        type: string
+  push:
+    tags:
+      - "v*"
 
 permissions:
   contents: read
@@ -19,13 +14,109 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-      - run: python -m pip install --upgrade pip build twine
-      - run: python -m build
-      - run: twine check dist/*
+          python-version: "3.12"
+      - name: Verify stable SemVer tag, origin/main ancestry, and package versions
+        shell: python
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          import os, re, subprocess, sys, tomllib
+          from pathlib import Path
+
+          sys.path.insert(0, str(Path.cwd() / "src"))
+          tag = os.environ["TAG_NAME"]
+          if not re.fullmatch(r"v\d+\.\d+\.\d+", tag):
+              raise SystemExit(f"Refusing non-stable tag: {tag!r}")
+          expected_version = tag[1:]
+
+          # Require tagged commit to be an ancestor of origin/main
+          subprocess.run(["git", "fetch", "origin", "main"], check=True)
+          tag_sha = subprocess.check_output(["git", "rev-list", "-n", "1", tag], text=True).strip()
+          anc = subprocess.run(["git", "merge-base", "--is-ancestor", tag_sha, "origin/main"])
+          if anc.returncode != 0:
+              raise SystemExit(f"Tag {tag} ({tag_sha}) is not an ancestor of origin/main")
+
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          proj_ver = pyproject["project"]["version"]
+          if proj_ver != expected_version:
+              raise SystemExit(f"pyproject.toml version {proj_ver!r} != tag {expected_version!r}")
+
+          import ssr_verify
+          if ssr_verify.__version__ != expected_version:
+              raise SystemExit(f"ssr_verify.__version__ {ssr_verify.__version__!r} != tag {expected_version!r}")
+
+          cff_text = Path("CITATION.cff").read_text(encoding="utf-8")
+          cff_match = re.search(r'^version:\s*"([^"]+)"', cff_text, re.M)
+          if not cff_match or cff_match.group(1) != expected_version:
+              raise SystemExit(f"CITATION.cff version mismatch against tag {expected_version!r}")
+
+          print(f"Verified stable release tag={tag} sha={tag_sha} version={expected_version}")
+
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+          twine check dist/*
+
+      - name: Verify built wheel in isolated zero-dep venv
+        shell: python
+        env:
+          EXPECTED_VERSION: ${{ github.ref_name }}
+        run: |
+          import os, pathlib, subprocess, tempfile, venv
+
+          expected_ver = os.environ["EXPECTED_VERSION"].lstrip("v")
+          repo = pathlib.Path.cwd()
+          wheels = sorted((repo / "dist").glob("*.whl"))
+          if len(wheels) != 1:
+              raise SystemExit(f"Expected 1 wheel, found {wheels}")
+
+          with tempfile.TemporaryDirectory() as td:
+              td_path = pathlib.Path(td)
+              vdir = td_path / "clean-venv"
+              venv.create(vdir, with_pip=True)
+              scripts_dir = vdir / ("Scripts" if os.name == "nt" else "bin")
+              vpy = scripts_dir / ("python.exe" if os.name == "nt" else "python")
+              vcli = scripts_dir / ("ssr-verify.exe" if os.name == "nt" else "ssr-verify")
+              env = {k: v for k, v in os.environ.items() if k.upper() != "PYTHONPATH"}
+
+              subprocess.run(
+                  [str(vpy), "-m", "pip", "install", "--no-deps", str(wheels[0])],
+                  check=True,
+                  env=env,
+                  cwd=td,
+              )
+
+              ver_out = subprocess.check_output(
+                  [str(vcli), "--version"], text=True, env=env, cwd=td
+              ).strip()
+              if ver_out != f"ssr-verify {expected_ver}":
+                  raise SystemExit(f"CLI --version mismatch: {ver_out!r}")
+
+              subprocess.run([str(vcli), "--help"], check=True, env=env, cwd=td)
+
+              probe = (
+                  "import io, pathlib, zipfile, ssr_verify\n"
+                  "from ssr_verify.xlsx_scanner import scan_xlsx_bytes, to_sarif\n"
+                  f"if ssr_verify.__version__ != {expected_ver!r}: raise SystemExit('version mismatch')\n"
+                  f"if not pathlib.Path(ssr_verify.__file__).resolve().is_relative_to(pathlib.Path({str(vdir)!r}).resolve()): "
+                  "raise SystemExit('imported outside isolated venv')\n"
+                  "buf = io.BytesIO()\n"
+                  "with zipfile.ZipFile(buf, 'w') as zf:\n"
+                  "    zf.writestr('xl/workbook.xml', '<?xml version=\"1.0\"?><workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><sheets><sheet name=\"S1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>')\n"
+                  "    zf.writestr('xl/_rels/workbook.xml.rels', '<?xml version=\"1.0\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Target=\"worksheets/sheet1.xml\"/></Relationships>')\n"
+                  "    zf.writestr('xl/worksheets/sheet1.xml', '<?xml version=\"1.0\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"2\"><c r=\"B2\" t=\"e\"><f t=\"array\" ref=\"B2:C3\">SUM(#REF!)</f><v>#REF!</v></c><c r=\"C2\" t=\"e\"><v>#REF!</v></c></row><row r=\"5\"><c r=\"E5\" t=\"e\"><v>#REF!</v></c></row></sheetData></worksheet>')\n"
+                  "res = scan_xlsx_bytes(buf.getvalue(), source_name='smoke.xlsx')\n"
+                  "if res['tier1_categories'] != {'A1_BROKEN_REF': 2, 'C1_PASTED_REF': 1}: raise SystemExit(f'unexpected scan: {res}')\n"
+                  "sarif = to_sarif({'results': [res]})\n"
+                  f"if sarif['runs'][0]['tool']['driver']['version'] != {expected_ver!r}: raise SystemExit('sarif version mismatch')\n"
+                  "print('WHEEL VERIFIED:', ssr_verify.__version__, ssr_verify.__file__)\n"
+              )
+              subprocess.run([str(vpy), "-B", "-O", "-c", probe], check=True, env=env, cwd=td)
+
       - uses: actions/upload-artifact@v4
         with:
           name: python-package-distributions

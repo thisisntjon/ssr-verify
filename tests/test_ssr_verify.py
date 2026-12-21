@@ -7,6 +7,7 @@ SHA256SUMS tampering detection, overlay application, and SPDX license purity.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import io
 import json
@@ -18,6 +19,7 @@ from pathlib import Path
 
 from ssr_verify import __version__
 from ssr_verify.checker import check_bundle
+from ssr_verify.cli import main as cli_main
 from ssr_verify.overlays import apply_overlay_file
 from ssr_verify.receipts import build_receipts_index
 from ssr_verify.schema import (
@@ -31,7 +33,7 @@ from ssr_verify.schema import (
     write_sha256sums,
 )
 from ssr_verify.spot_audit import score_spot_audit_packet, write_spot_audit_receipt
-from ssr_verify.xlsx_scanner import scan_path, scan_xlsx_bytes, to_sarif
+from ssr_verify.xlsx_scanner import _parse_cell_range, scan_path, scan_xlsx_bytes, to_sarif
 
 
 def _make_xlsx(rows_xml: str, shared_strings: list[str] | None = None, ext_links: list[str] | None = None) -> bytes:
@@ -447,6 +449,155 @@ class TestSsrVerifyMod1(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 build_receipts_index([bdir], strict_canary=True)
+
+    def test_11_xlsx_array_formula_siblings_not_mislabeled_c1(self) -> None:
+        self.assertEqual(_parse_cell_range("A1"), [(1, 1, 1, 1)])
+        self.assertEqual(_parse_cell_range("B2:C4"), [(2, 2, 4, 3)])
+        self.assertEqual(_parse_cell_range("AA1:AB50"), [(1, 27, 50, 28)])
+        self.assertEqual(_parse_cell_range("$C$4:$B$2"), [(2, 2, 4, 3)])
+        self.assertEqual(_parse_cell_range("#REF!"), [])
+
+        # Primary regression: anchor <f t="array" ref="B2:C4"> with sibling #REF! cells B3, C2, C4
+        # lacking <f> tags MUST be classified as formula-driven (A1_BROKEN_REF), while isolated
+        # pasted #REF! cell E5 outside the range MUST remain C1_PASTED_REF.
+        array_xlsx = _make_xlsx(
+            rows_xml=(
+                '<row r="1">'
+                '<c r="A1" t="e"><f t="array" ref="A1">SUM(#REF!)</f><v>#REF!</v></c>'
+                '<c r="AA1"><f t="array" ref="AA1:AB50">INDEX(Sheet2!#REF!,ROW(1:50))</f><v>42</v></c>'
+                "</row>"
+                '<row r="2">'
+                '<c r="A2" t="e"><v>#REF!</v></c>'
+                '<c r="B2" t="e"><f t="array" ref="B2:C4">MMULT(A2:A4,#REF!)</f><v>#REF!</v></c>'
+                '<c r="C2" t="e"><v>#REF!</v></c>'
+                '<c r="D2" t="e"><f t="shared" ref="D2:D4" si="0">A2+#REF!</f><v>#REF!</v></c>'
+                "</row>"
+                '<row r="3">'
+                '<c r="B3" t="e"><v>#REF!</v></c>'
+                '<c r="D3" t="e"><f t="shared" si="0"/><v>#REF!</v></c>'
+                "</row>"
+                '<row r="4">'
+                '<c r="C4" t="e"><v>#REF!</v></c>'
+                '<c r="D4" t="e"><v>#REF!</v></c>'
+                "</row>"
+                '<row r="5"><c r="E5" t="e"><v>#REF!</v></c></row>'
+                '<row r="50">'
+                '<c r="AB50" t="e"><v>#REF!</v></c>'
+                '<c r="AC50" t="e"><v>#REF!</v></c>'
+                "</row>"
+            )
+        )
+        res = scan_xlsx_bytes(array_xlsx, source_name="array_test.xlsx")
+        self.assertTrue(res["zip_ok"])
+        by_cell = {f["cell"]: f for f in res["findings"]}
+
+        # Array anchor + siblings B3, C2, C4 + AA1:AB50 sibling AB50 + single-cell A1 + shared D2/D3/D4
+        for formula_cell in ("A1", "B2", "C2", "B3", "C4", "AB50", "D2", "D3", "D4"):
+            self.assertIn(formula_cell, by_cell, msg=f"missing finding for {formula_cell}")
+            self.assertEqual(by_cell[formula_cell]["category"], "A1_BROKEN_REF", msg=formula_cell)
+            self.assertTrue(by_cell[formula_cell]["has_formula"], msg=formula_cell)
+
+        # Isolated pasted #REF! cells outside all formula ranges remain C1_PASTED_REF
+        for pasted_cell in ("A2", "E5", "AC50"):
+            self.assertIn(pasted_cell, by_cell, msg=f"missing finding for {pasted_cell}")
+            self.assertEqual(by_cell[pasted_cell]["category"], "C1_PASTED_REF", msg=pasted_cell)
+            self.assertFalse(by_cell[pasted_cell]["has_formula"], msg=pasted_cell)
+
+        self.assertEqual(res["tier1_categories"], {"A1_BROKEN_REF": 9, "C1_PASTED_REF": 3})
+
+        # Multi-sheet isolation: array ref on Sheet1 must NOT mask pasted #REF! on Sheet2!B3
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(
+                "xl/workbook.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                '<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/>'
+                '<sheet name="Sheet2" sheetId="2" r:id="rId2"/></sheets></workbook>',
+            )
+            zf.writestr(
+                "xl/_rels/workbook.xml.rels",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Target="worksheets/sheet1.xml"/>'
+                '<Relationship Id="rId2" Target="worksheets/sheet2.xml"/></Relationships>',
+            )
+            zf.writestr(
+                "xl/worksheets/sheet1.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                '<row r="2"><c r="B2" t="e"><f t="array" ref="B2:C4">SUM(#REF!)</f><v>#REF!</v></c></row>'
+                '<row r="3"><c r="B3" t="e"><v>#REF!</v></c></row>'
+                "</sheetData></worksheet>",
+            )
+            zf.writestr(
+                "xl/worksheets/sheet2.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                '<row r="3"><c r="B3" t="e"><v>#REF!</v></c></row>'
+                "</sheetData></worksheet>",
+            )
+        multi_res = scan_xlsx_bytes(buf.getvalue(), source_name="multi_sheet.xlsx")
+        sheet_findings = {(f["sheet"], f["cell"]): f["category"] for f in multi_res["findings"]}
+        self.assertEqual(sheet_findings[("Sheet1", "B2")], "A1_BROKEN_REF")
+        self.assertEqual(sheet_findings[("Sheet1", "B3")], "A1_BROKEN_REF")
+        self.assertEqual(sheet_findings[("Sheet2", "B3")], "C1_PASTED_REF")
+
+    def test_12_cli_error_hygiene_csv_bom_and_citation_parity(self) -> None:
+        # 1. CLI error output must sanitize sensitive local user paths
+        for bad_path in (
+            r"C:\Users\alice_secret\private\missing_workbook.xlsx",
+            "/home/alice_secret/private/missing_workbook.xlsx",
+        ):
+            out_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf):
+                code = cli_main(["scan-xlsx", bad_path])
+            self.assertEqual(code, 1)
+            payload = json.loads(out_buf.getvalue())
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["error_type"], "FileNotFoundError")
+            self.assertNotIn("alice_secret", payload["error"])
+            self.assertNotIn(r"C:\Users", payload["error"])
+            self.assertNotIn("/home/", payload["error"])
+            self.assertIn("missing_workbook.xlsx", payload["error"])
+
+        # 2. UTF-8 BOM on CSV must not hide forbidden column header under hash_keyed_no_verbatim
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td)
+            hk_row = _valid_row(
+                erratum_id="SSR-2026-GAIA-001",
+                audit_id="gaia-audit-2026",
+                domain="ai_benchmark",
+                target_id="gaia-001",
+                locator="task_hash:abc123",
+                severity="T1_CRITICAL",
+                category="brittle_exact_match_grader",
+                action="patch_harness",
+                summary="Hash-keyed task fails formatting equivalence.",
+                evidence={"observed": "format_mismatch=currency", "source_sha256": "c" * 63 + "d"},
+                canary_policy="hash_keyed_no_verbatim",
+            )
+            (bdir / "errata_rows.jsonl").write_text(json.dumps(hk_row) + "\n", encoding="utf-8", newline="\n")
+            # Write UTF-8 BOM before forbidden first column header 'gold_answer'
+            (bdir / "leaked.csv").write_bytes(b"\xef\xbb\xbfgold_answer,notes\nsecret,1\n")
+            write_sha256sums(bdir)
+
+            res = check_bundle(bdir, strict_canary=True)
+            self.assertFalse(res["ok"])
+            self.assertTrue(
+                any("forbidden CSV header 'gold_answer'" in issue for issue in res["issues"]),
+                msg=str(res["issues"]),
+            )
+
+        # 3. CITATION.cff and SARIF driver version match pyproject.toml and __version__
+        root = Path(__file__).resolve().parents[1]
+        cff_text = (root / "CITATION.cff").read_text(encoding="utf-8")
+        m = re.search(r'^version:\s*"([^"]+)"', cff_text, re.M)
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group(1), __version__)
+        sarif = to_sarif({"results": []})
+        self.assertEqual(sarif["runs"][0]["tool"]["driver"]["version"], __version__)
 
 
 if __name__ == "__main__":

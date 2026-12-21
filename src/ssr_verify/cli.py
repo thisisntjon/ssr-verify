@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -11,9 +12,39 @@ from ssr_verify import __version__
 from ssr_verify.checker import check_bundle, verify_live_pmc_s3
 from ssr_verify.overlays import apply_overlay_file
 from ssr_verify.receipts import build_receipts_index
-from ssr_verify.schema import build_frictionless_datapackage, write_sha256sums
+from ssr_verify.schema import build_frictionless_datapackage, redact_pii, write_sha256sums
 from ssr_verify.spot_audit import score_spot_audit_packet, write_spot_audit_receipt
 from ssr_verify.xlsx_scanner import scan_path, to_sarif
+
+_WIN_DRIVE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_:/\\])[A-Za-z]:[/\\][^\s'\",;)\]}]+")
+
+
+def _safe_basename(raw_path: str) -> str:
+    parts = [p for p in re.split(r"[/\\]+", str(raw_path).strip()) if p]
+    return redact_pii(parts[-1]) if parts else "<path>"
+
+
+def _sanitize_error_text(text: str) -> str:
+    clean = redact_pii(text)
+    return _WIN_DRIVE_PATH_RE.sub(lambda m: _safe_basename(m.group(0)), clean)
+
+
+def _format_cli_error(exc: Exception) -> dict[str, Any]:
+    err_type = type(exc).__name__
+    if isinstance(exc, json.JSONDecodeError):
+        msg = f"{err_type}: {exc.msg} (line {exc.lineno}, column {exc.colno})"
+    elif isinstance(exc, UnicodeDecodeError):
+        msg = f"{err_type}: {exc.reason} (byte {exc.start})"
+    elif isinstance(exc, OSError):
+        detail = exc.strerror or _sanitize_error_text(str(exc))
+        names = [_safe_basename(str(fn)) for fn in (exc.filename, exc.filename2) if fn]
+        if names:
+            msg = f"{err_type}: {detail} ({', '.join(names)})"
+        else:
+            msg = f"{err_type}: {_sanitize_error_text(str(exc))}"
+    else:
+        msg = f"{err_type}: {_sanitize_error_text(str(exc))}"
+    return {"ok": False, "error_type": err_type, "error": msg}
 
 
 def _emit(payload: Any, pretty: bool = False) -> None:
@@ -174,7 +205,7 @@ def main(argv: list[str] | None = None) -> int:
             _emit(payload, pretty=args.pretty)
             return 0
     except Exception as exc:
-        _emit({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, pretty=args.pretty)
+        _emit(_format_cli_error(exc), pretty=args.pretty)
         return 1
 
     return 0
